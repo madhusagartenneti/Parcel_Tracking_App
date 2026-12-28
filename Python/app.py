@@ -1,4 +1,4 @@
-from flask import Flask, request, render_template_string, send_file, url_for
+from flask import Flask, request, render_template_string, send_file, url_for, abort
 from openpyxl import load_workbook, Workbook
 from reportlab.pdfgen import canvas
 from reportlab.graphics.barcode import createBarcodeDrawing
@@ -27,7 +27,7 @@ LOCK = threading.RLock()
 
 MASTER_HEADERS = [
     "Barcode_ID", "From_Address", "To_Address", "Invoice_Number",
-    "Part_Name", "Part_Code", "Material_Quality", "Box_Quality",
+    "Part_Name", "Part_Code",
     "Total_Boxes", "Quantity", "Created_Date",
 ]
 SCAN_HEADERS = MASTER_HEADERS + ["Scan_Date", "Scan_Time"]
@@ -38,8 +38,20 @@ app.secret_key = "local-parcel-tracker"
 
 
 # =========================================================
-# EXCEL HELPERS
+# HELPERS
 # =========================================================
+def clean_barcode(value):
+    """Normalize barcode IDs read from Excel (handles ints, floats like 2612281.0, and strings)."""
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    text = re.sub(r"\s+", "", str(value)).strip().upper()
+    if re.fullmatch(r"\d+\.0+", text):
+        text = text.split(".", 1)[0]
+    return text
+
+
 def ensure_folders():
     EXCEL_DIR.mkdir(parents=True, exist_ok=True)
     BARCODE_DIR.mkdir(parents=True, exist_ok=True)
@@ -104,7 +116,15 @@ def ensure_workbook():
         ws.append(CUSTOMER_HEADERS)
         changed = True
 
-    # Add newly introduced columns to existing workbooks without deleting data.
+    # Remove obsolete columns from existing workbooks while preserving all other data.
+    for sheet_name in ("Parcel_Master", "Scan_Records"):
+        ws = wb[sheet_name]
+        for col in range(ws.max_column, 0, -1):
+            header = str(ws.cell(1, col).value or "").strip()
+            if header in ("Material_Quality", "Box_Quality"):
+                ws.delete_cols(col, 1)
+                changed = True
+
     for sheet_name, headers in (
         ("Parcel_Master", MASTER_HEADERS),
         ("Scan_Records", SCAN_HEADERS),
@@ -121,7 +141,6 @@ def ensure_workbook():
             changed = True
             continue
 
-        # Keep Scan_Records in the same parcel-column order, followed by scan timestamps.
         if sheet_name == "Scan_Records":
             for required_column in ("Quantity", "Created_Date"):
                 if required_column not in existing_headers:
@@ -137,8 +156,6 @@ def ensure_workbook():
                 existing_headers.append(header)
                 changed = True
 
-    # Backfill legacy creation dates from the date prefix in existing barcodes.
-    # Barcodes without a YYYYMMDD prefix are left blank rather than guessed.
     for sheet_name in ("Parcel_Master", "Scan_Records"):
         ws = wb[sheet_name]
         headers_now = [str(ws.cell(1, col).value or "").strip() for col in range(1, ws.max_column + 1)]
@@ -149,7 +166,7 @@ def ensure_workbook():
             continue
         for row_number in range(2, ws.max_row + 1):
             if ws.cell(row_number, created_col).value in (None, ""):
-                barcode_value = str(ws.cell(row_number, barcode_col).value or "").strip()
+                barcode_value = clean_barcode(ws.cell(row_number, barcode_col).value)
                 match = re.match(r"^(\d{8})PAR", barcode_value, re.IGNORECASE)
                 if match:
                     try:
@@ -164,35 +181,74 @@ def ensure_workbook():
     wb.close()
 
 
-def load_database():
-    ensure_workbook()
-    return load_workbook(DB_FILE)
+def header_columns(ws):
+    """Return worksheet header names mapped to their actual 1-based columns."""
+    result = {}
+    for col in range(1, ws.max_column + 1):
+        name = str(ws.cell(1, col).value or "").strip()
+        if name and name not in result:
+            result[name] = col
+    return result
+
+
+def row_as_dict(ws, row_number):
+    """Read a worksheet row by header name, not by assumed column order."""
+    columns = header_columns(ws)
+    return {name: ws.cell(row_number, col).value for name, col in columns.items()}
+
+
+def append_by_headers(ws, record, required_headers=None):
+    """Append values into the correct columns even if an older sheet is reordered."""
+    columns = header_columns(ws)
+    if required_headers:
+        missing = [name for name in required_headers if name not in columns]
+        if missing:
+            raise ValueError("Missing Excel columns: " + ", ".join(missing))
+    new_row = ws.max_row + 1
+    for name, value in record.items():
+        if name in columns:
+            cell = ws.cell(new_row, columns[name])
+            if name == "Barcode_ID":
+                cell.value = str(value)
+                cell.number_format = "@"  # Force text format in Excel
+            else:
+                cell.value = value
+    return new_row
 
 
 def next_barcode_id(ws):
-    """
-    Generate barcode format:
-    YYYYMMDDPAR000001
-
-    Serial number starts from 000001 for each new date.
-    """
-    today = datetime.now().strftime("%Y%m%d")
+    """Generate exactly 10 digits: YYMMDD + 4-digit daily serial (2612280001)."""
+    today = datetime.now().strftime("%y%m%d")
     highest = 0
+    existing_today = set()
+    barcode_col = header_columns(ws).get("Barcode_ID")
+    if barcode_col is None:
+        raise ValueError("Parcel_Master is missing the Barcode_ID column.")
 
-    for row in ws.iter_rows(
-        min_row=2, min_col=1, max_col=1, values_only=True
-    ):
-        value = str(row[0] or "").strip().upper()
-        match = re.fullmatch(r"(\d{8})PAR(\d+)", value)
+    pattern = re.compile(rf"^{re.escape(today)}(\d{{4}})$")
+    for row in ws.iter_rows(min_row=2, min_col=barcode_col, max_col=barcode_col, values_only=True):
+        value = clean_barcode(row[0])
+        if value:
+            existing_today.add(value)
+        match = pattern.fullmatch(value)
+        if match:
+            highest = max(highest, int(match.group(1)))
 
-        if match and match.group(1) == today:
-            highest = max(highest, int(match.group(2)))
-
-    return f"{today}PAR{highest + 1:06d}"
+    next_num = highest + 1
+    while next_num <= 9999:
+        candidate = f"{today}{next_num:04d}"
+        if candidate not in existing_today:
+            return candidate
+        next_num += 1
+    raise ValueError("Today's barcode serial limit (9999) has been reached.")
 
 
 def get_sheet_count(ws):
-    return max(0, ws.max_row - 1)
+    count = 0
+    for row in ws.iter_rows(min_row=2, values_only=True):
+        if any(cell not in (None, "") for cell in row):
+            count += 1
+    return count
 
 
 def load_customers(read_only=True):
@@ -200,23 +256,47 @@ def load_customers(read_only=True):
     ensure_workbook()
     wb = load_workbook(DB_FILE, read_only=read_only, data_only=True)
     ws = wb["Customers"]
+    customer_columns = header_columns(ws)
     customers = []
-    for row in ws.iter_rows(min_row=2, values_only=True):
-        if not row or not row[0]:
+    for row_no in range(2, ws.max_row + 1):
+        customer_id = ws.cell(row_no, customer_columns.get("Customer_ID", 1)).value
+        if not customer_id:
             continue
-        item = dict(zip(CUSTOMER_HEADERS, row[:len(CUSTOMER_HEADERS)]))
-        customers.append(item)
+        customers.append({
+            name: ws.cell(row_no, col).value
+            for name, col in customer_columns.items()
+        })
     wb.close()
     return customers
 
 
 def next_customer_id(ws):
     highest = 0
-    for row in ws.iter_rows(min_row=2, min_col=1, max_col=1, values_only=True):
-        match = re.fullmatch(r"CUS(\d+)", str(row[0] or "").strip().upper())
+    customer_col = header_columns(ws).get("Customer_ID")
+    if customer_col is None:
+        raise ValueError("Customers sheet is missing Customer_ID column.")
+    for row_no in range(2, ws.max_row + 1):
+        match = re.fullmatch(r"CUS(\d+)", str(ws.cell(row_no, customer_col).value or "").strip().upper())
         if match:
             highest = max(highest, int(match.group(1)))
     return f"CUS{highest + 1:06d}"
+
+
+def load_sheet_rows(sheet_name):
+    with LOCK:
+        ensure_workbook()
+        wb = load_workbook(DB_FILE, read_only=True, data_only=True)
+        ws = wb[sheet_name]
+        cols = header_columns(ws)
+        rows = []
+        for r in range(2, ws.max_row + 1):
+            rec = {name: ws.cell(r, col).value for name, col in cols.items()}
+            if any(v not in (None, "") for v in rec.values()):
+                if "Barcode_ID" in rec:
+                    rec["Barcode_ID"] = clean_barcode(rec["Barcode_ID"])
+                rows.append(rec)
+        wb.close()
+        return rows
 
 
 # =========================================================
@@ -306,7 +386,7 @@ def make_label_pdf(records):
             )
 
     def draw_label(pdf, rec):
-        barcode_id = str(rec["Barcode_ID"])
+        barcode_id = clean_barcode(rec["Barcode_ID"])
 
         fill(pdf, WHITE)
         pdf.rect(0, 0, page_w, page_h, fill=1, stroke=0)
@@ -315,7 +395,6 @@ def make_label_pdf(records):
         pdf.roundRect(2.2 * mm, 2.2 * mm, page_w - 4.4 * mm,
                       page_h - 4.4 * mm, 2 * mm, fill=0, stroke=1)
 
-        # Branded header
         fill(pdf, NAVY)
         pdf.roundRect(2.2 * mm, page_h - 14 * mm, page_w - 4.4 * mm,
                       11.8 * mm, 2 * mm, fill=1, stroke=0)
@@ -329,7 +408,6 @@ def make_label_pdf(records):
         pdf.setFont("Helvetica", 5.2)
         pdf.drawRightString(page_w - 5 * mm, page_h - 10.2 * mm, "HANDLE WITH CARE")
 
-        # Sender and receiver panels
         margin, gap = 5 * mm, 3 * mm
         card_y, card_h = 43 * mm, 14 * mm
         card_w = (page_w - 2 * margin - gap) / 2
@@ -338,7 +416,6 @@ def make_label_pdf(records):
         address_card(pdf, margin + card_w + gap, card_y, card_w, card_h,
                      "TO / RECEIVER", rec.get("To_Address"))
 
-        # Shipment details panel
         info_x, info_y = margin, 30 * mm
         info_w, info_h = page_w - 2 * margin, 10.5 * mm
         stroke(pdf, BORDER)
@@ -365,7 +442,6 @@ def make_label_pdf(records):
                 fit_text(pdf, value, width, "Helvetica-Bold", 6.1)
             )
 
-        # Box sequence only (quality fields removed from the entry screen).
         box_no = rec.get("Box_Number")
         total_boxes = rec.get("Total_Boxes", 1)
         box_text = f"BOX {box_no} OF {total_boxes}" if box_no else f"TOTAL BOXES: {total_boxes}"
@@ -375,21 +451,17 @@ def make_label_pdf(records):
         pdf.drawString(margin, 27.5 * mm, quantity_text)
         pdf.drawRightString(page_w - margin, 27.5 * mm, box_text)
 
-        # Code 128 barcode: 12 mm height, maximum 80 mm width.
         drawing = createBarcodeDrawing(
-            "Code128", value=barcode_id,
-            barHeight=12 * mm, barWidth=0.42,
-            humanReadable=False
+            "Code128",
+            value=barcode_id,
+            barHeight=16 * mm,
+            barWidth=0.60,
+            humanReadable=False,
+            quiet=True,
         )
-        max_barcode_width = 80 * mm
-        scale_x = min(1.0, max_barcode_width / drawing.width)
-        rendered_width = drawing.width * scale_x
-        barcode_x = (page_w - rendered_width) / 2
-
-        # Scale horizontally only so the barcode height remains exactly 12 mm.
+        barcode_x = (page_w - drawing.width) / 2
         pdf.saveState()
         pdf.translate(barcode_x, 7 * mm)
-        pdf.scale(scale_x, 1.0)
         renderPDF.draw(drawing, pdf, 0, 0)
         pdf.restoreState()
 
@@ -411,7 +483,7 @@ def make_label_pdf(records):
 
         draw_label(combined_pdf, label_record)
 
-        barcode_id = str(rec["Barcode_ID"])
+        barcode_id = clean_barcode(rec["Barcode_ID"])
         individual_path = BARCODE_DIR / f"{barcode_id}.pdf"
         individual_pdf = canvas.Canvas(str(individual_path), pagesize=(page_w, page_h))
         draw_label(individual_pdf, label_record)
@@ -465,8 +537,6 @@ h1{font-size:27px;margin:0 0 8px;letter-spacing:-.4px}h2{font-size:20px;margin:0
 .label-list{margin-top:18px}.label-item{padding:14px 0;border-bottom:1px solid var(--line)}.label-item:last-child{border-bottom:0}
 table{width:100%;border-collapse:collapse}th{background:#f4f8fb;color:#38536b;text-align:left;font-size:12px;letter-spacing:.3px;text-transform:uppercase}th,td{padding:13px 12px;border-bottom:1px solid #e5ecf2;vertical-align:middle}tr:hover td{background:#fbfdff}
 .barcode-id{font-family:Consolas,monospace;font-weight:800;letter-spacing:.3px;white-space:nowrap;color:#102f4b}
-
-/* History and pending lists */
 .table-wrap{overflow-x:auto}
 .history-tools{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0 18px}
 .history-tools input{flex:1 1 260px;margin:0}
@@ -476,7 +546,11 @@ table{width:100%;border-collapse:collapse}th{background:#f4f8fb;color:#38536b;te
 .status-pending{background:#fff7ed;color:#9a3412}
 .count-line{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0 18px}
 .count-chip{background:#f4f8fb;border:1px solid var(--line);border-radius:10px;padding:10px 14px;font-weight:700}
-
+.camera-box{margin:0 0 18px;padding:18px;border:1px solid var(--line);border-radius:14px;background:#fff}
+.camera-controls{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+#camera-reader{width:100%;max-width:520px;border-radius:12px;overflow:hidden;background:#0f2337}
+.camera-status{font-size:13px;color:var(--muted)}
+@media print{body{background:#fff!important;color:#000!important;font-size:10pt}.top,.no-print,form,.btn,button{display:none!important}.wrap{max-width:none;margin:0;padding:0}.card{box-shadow:none;border:0;padding:0;margin:0 0 10px}.table-wrap{overflow:visible!important}table{width:100%!important;min-width:0!important;border-collapse:collapse}th,td{border:1px solid #999!important;padding:6px!important;color:#000!important}thead{display:table-header-group}tr{break-inside:avoid}h1{font-size:18pt}}
 @media(max-width:760px){.grid{grid-template-columns:1fr}.topin{align-items:flex-start}.wrap{margin:20px auto;padding:0 13px 30px}.card{padding:17px}.brand{font-size:19px}.nav{gap:4px}.nav a{padding:8px}.wrap h1{font-size:23px}.btn,button{padding:10px 12px;font-size:12px;margin:4px 5px 4px 0}.history-tools{gap:8px}.history-tools input{flex-basis:100%}.search-form input{flex-basis:100%}}
 """
 
@@ -594,7 +668,13 @@ def customers_page():
                 wb = load_workbook(DB_FILE)
                 ws = wb["Customers"]
                 customer_id = next_customer_id(ws)
-                ws.append([customer_id, name, mobile, email, address])
+                append_by_headers(ws, {
+                    "Customer_ID": customer_id,
+                    "Customer_Name": name,
+                    "Mobile_Number": mobile,
+                    "Email": email,
+                    "Full_Address": address,
+                }, CUSTOMER_HEADERS)
                 save_workbook(wb)
                 wb.close()
                 wb = None
@@ -624,10 +704,12 @@ def customers_page():
         """
         return page("Customers", render_template_string(body, customers=customers))
     except PermissionError:
-        if wb is not None: wb.close()
+        if wb is not None:
+            wb.close()
         return page("Excel Locked", '<div class="error">Close the Excel workbook and try again.</div>'), 423
     except Exception as exc:
-        if wb is not None: wb.close()
+        if wb is not None:
+            wb.close()
         return page("Customer Error", f'<div class="error">{html.escape(str(exc))}</div><a class="btn" href="/customers">Back</a>'), 400
 
 
@@ -636,6 +718,8 @@ def customers_page():
 # =========================================================
 @app.route("/entry", methods=["GET", "POST"])
 def entry():
+    customers = load_customers()
+
     if request.method == "POST":
         wb = None
 
@@ -655,8 +739,6 @@ def entry():
                 "Invoice_Number": request.form.get("invoice_number", "").strip(),
                 "Part_Name": request.form.get("part_name", "").strip(),
                 "Part_Code": request.form.get("part_code", "").strip(),
-                "Material_Quality": "",
-                "Box_Quality": "",
                 "Total_Boxes": total,
                 "Quantity": quantity,
                 "Created_Date": created_date,
@@ -684,18 +766,13 @@ def entry():
                     barcode_id = next_barcode_id(ws)
                     record = {"Barcode_ID": barcode_id, **common}
 
-                    ws.append([
-                        record.get(header)
-                        for header in MASTER_HEADERS
-                    ])
-
+                    append_by_headers(ws, record, MASTER_HEADERS)
                     records.append(record)
 
                 save_workbook(wb)
                 wb.close()
                 wb = None
 
-            # Excel rows are saved before PDF generation.
             combined_pdf_path, individual_pdf_paths = make_label_pdf(records)
 
             individual_urls = [
@@ -728,749 +805,533 @@ def entry():
                     <div class="label-item">
                         <b>{{ item.id }}</b><br><br>
                         <a class="btn secondary" href="{{ item.url }}">
-                            Download Label PDF
+                            Download {{ item.id }} PDF
                         </a>
                     </div>
                 {% endfor %}
             </div>
-
-            <div class="notice">
-                <b>Saved to Excel:</b><br>{{ db_path }}
-                <br><br>
-                <b>PDF folder:</b><br>{{ barcode_path }}
-                <br><br>
-                Sheet: Parcel_Master
-            </div>
-
-            <p>
-                <a class="btn secondary" href="/entry">Add Another Parcel</a>
-                <a class="btn secondary" href="/">Dashboard</a>
-            </p>
             """
 
             return page(
-                "Parcel Saved",
+                "Parcel Created",
                 render_template_string(
                     body,
                     total=total,
                     first=records[0]["Barcode_ID"],
                     last=records[-1]["Barcode_ID"],
-                    pdf_url=url_for(
-                        "download_labels",
-                        filename=combined_pdf_path.name,
-                    ),
+                    pdf_url=url_for("download_labels", filename=combined_pdf_path.name),
                     individual_urls=individual_urls,
-                    db_path=str(DB_FILE),
-                    barcode_path=str(BARCODE_DIR),
                 ),
             )
 
         except PermissionError:
             if wb is not None:
                 wb.close()
-
-            return page(
-                "Excel File Locked",
-                '<div class="error"><h2>Could not write to Excel</h2>'
-                '<p>Close Parcel_Tracking_Template.xlsx in Excel and try again. '
-                'Also check whether another program is using the file.</p></div>',
-            ), 423
-
+            return page("Excel Locked", '<div class="error">Close the Excel workbook and try again.</div>'), 423
         except Exception as exc:
             if wb is not None:
                 wb.close()
+            return page("Entry Error", f'<div class="error">{html.escape(str(exc))}</div><a class="btn" href="/entry">Back to Entry</a>'), 400
 
-            return page(
-                "Entry Error",
-                f'<div class="error"><h2>Could not save parcel / generate label</h2>'
-                f'<p>{html.escape(str(exc))}</p>'
-                f'<p>If the Excel row was saved, check Parcel_Master before '
-                f'retrying to avoid duplicate entries.</p>'
-                f'<a class="btn" href="/entry">Back</a></div>',
-            ), 400
-
-    customers = load_customers()
-    body = """
+    form_body = """
     <h1>New Parcel Entry</h1>
-    <p class="muted">Choose sender and receiver from your saved customer list. Their saved address details will appear automatically. You can edit the address for this parcel if needed.</p>
-    <form class="card" method="post">
+    <p class="muted">Select saved customers or enter addresses manually, then generate one Code 128 barcode label per box (format: YYMMDD + 4-digit serial, e.g. 2612280001).</p>
+
+    <form method="post" class="card">
       <div class="grid">
         <div class="field">
-          <label>FROM CUSTOMER / SENDER *</label>
-          <select id="from_customer" onchange="fillCustomer('from')" required>
-            <option value="">Select sender customer</option>
-            {% for c in customers %}<option value="{{ c.Customer_ID }}" data-name="{{ c.Customer_Name|e }}" data-address="{{ c.Full_Address|e }}">{{ c.Customer_Name }} ({{ c.Customer_ID }})</option>{% endfor %}
+          <label>QUICK FILL FROM ADDRESS</label>
+          <select id="from_preset" onchange="applyPreset('from_preset','from_address')">
+            <option value="">-- Select saved customer --</option>
+            {% for c in customers %}
+              <option value="{{ c.Full_Address|e }}">{{ c.Customer_Name }} ({{ c.Customer_ID }})</option>
+            {% endfor %}
           </select>
-          <label style="display:block;margin-top:12px">FROM ADDRESS DETAILS *</label>
-          <textarea id="from_address" name="from_address" rows="3" placeholder="Sender name and complete address" required></textarea>
         </div>
         <div class="field">
-          <label>TO CUSTOMER / RECEIVER *</label>
-          <select id="to_customer" onchange="fillCustomer('to')" required>
-            <option value="">Select receiver customer</option>
-            {% for c in customers %}<option value="{{ c.Customer_ID }}" data-name="{{ c.Customer_Name|e }}" data-address="{{ c.Full_Address|e }}">{{ c.Customer_Name }} ({{ c.Customer_ID }})</option>{% endfor %}
+          <label>QUICK FILL TO ADDRESS</label>
+          <select id="to_preset" onchange="applyPreset('to_preset','to_address')">
+            <option value="">-- Select saved customer --</option>
+            {% for c in customers %}
+              <option value="{{ c.Full_Address|e }}">{{ c.Customer_Name }} ({{ c.Customer_ID }})</option>
+            {% endfor %}
           </select>
-          <label style="display:block;margin-top:12px">TO ADDRESS DETAILS *</label>
-          <textarea id="to_address" name="to_address" rows="3" placeholder="Receiver name and complete address" required></textarea>
         </div>
-        <div class="field"><label>INVOICE NUMBER *</label><input name="invoice_number" placeholder="INV-1001" required></div>
-        <div class="field"><label>PART NAME *</label><input name="part_name" placeholder="Part / material name" required></div>
-        <div class="field"><label>PART CODE *</label><input name="part_code" placeholder="PART-001" required></div>
-        <div class="field"><label>QUANTITY *</label><input name="quantity" type="number" min="0.01" step="any" placeholder="Enter total material quantity" required></div>
-        <div class="field"><label>TOTAL BOXES *</label><input name="total_boxes" type="number" min="1" max="500" value="1" required></div>
+        <div class="field">
+          <label>FROM ADDRESS *</label>
+          <textarea id="from_address" name="from_address" rows="3" required placeholder="Sender company & address"></textarea>
+        </div>
+        <div class="field">
+          <label>TO ADDRESS *</label>
+          <textarea id="to_address" name="to_address" rows="3" required placeholder="Receiver company & address"></textarea>
+        </div>
+        <div class="field">
+          <label>INVOICE NUMBER *</label>
+          <input name="invoice_number" required placeholder="e.g. INV-2026-001">
+        </div>
+        <div class="field">
+          <label>PART CODE *</label>
+          <input name="part_code" required placeholder="e.g. PRT-104">
+        </div>
+        <div class="field" style="grid-column:1/-1">
+          <label>PART NAME *</label>
+          <input name="part_name" required placeholder="e.g. Machined Shaft">
+        </div>
+        <div class="field">
+          <label>TOTAL BOXES (1–500) *</label>
+          <input type="number" name="total_boxes" min="1" max="500" value="1" required>
+        </div>
+        <div class="field">
+          <label>QUANTITY *</label>
+          <input type="number" step="any" min="0.01" name="quantity" required placeholder="e.g. 50">
+        </div>
       </div>
-      {% if not customers %}<div class="notice">No customers saved yet. <a href="/customers">Add customers first</a>, then return here to create a parcel.</div>{% endif %}
-      <button type="submit">Save Details & Generate Individual Barcodes</button>
-      <a class="btn secondary" href="/customers">Add / View Customers</a>
+      <button type="submit">Save Parcel & Generate Labels</button>
     </form>
+
     <script>
-    function fillCustomer(which) {
-      const select = document.getElementById(which + '_customer');
-      const option = select.options[select.selectedIndex];
-      const name = option.dataset.name || '';
-      const address = option.dataset.address || '';
-      document.getElementById(which + '_address').value = name ? name + String.fromCharCode(10) + address : '';
-    }
+      function applyPreset(selectId, targetId) {
+        const sel = document.getElementById(selectId);
+        const ta = document.getElementById(targetId);
+        if (sel && ta && sel.value) {
+          ta.value = sel.value;
+        }
+      }
     </script>
     """
-    return page("New Parcel", render_template_string(body, customers=customers))
+    return page("New Parcel", render_template_string(form_body, customers=customers))
 
 
 # =========================================================
-# DOWNLOAD BARCODE PDF
+# PARCELS LIST
 # =========================================================
-@app.route("/download-labels/<path:filename>")
-def download_labels(filename):
-    safe_name = Path(filename).name
+@app.route("/parcels")
+def parcels_page():
+    q = request.args.get("q", "").strip().lower()
+    rows = load_sheet_rows("Parcel_Master")
+    scanned_ids = {
+        clean_barcode(r.get("Barcode_ID"))
+        for r in load_sheet_rows("Scan_Records")
+    }
 
-    if safe_name != filename or not re.fullmatch(r"[A-Za-z0-9_.-]+\.pdf", safe_name):
-        return "Invalid filename", 400
+    filtered = []
+    for r in reversed(rows):
+        barcode = clean_barcode(r.get("Barcode_ID"))
+        haystack = " ".join(str(v or "") for v in r.values()).lower()
+        if q and q not in haystack:
+            continue
+        item = dict(r)
+        item["Barcode_ID"] = barcode
+        item["Scanned"] = barcode in scanned_ids
+        item["Label_Exists"] = (BARCODE_DIR / f"{barcode}.pdf").exists()
+        filtered.append(item)
 
-    pdf_path = BARCODE_DIR / safe_name
+    body = """
+    <h1>Registered Parcels</h1>
+    <div class="no-print"><button type="button" onclick="window.print()">Print Parcels</button></div>
+    <p class="muted">All generated box barcodes stored in <b>Parcel_Master</b>.</p>
 
-    if not pdf_path.is_file():
-        return "File not found", 404
+    <form method="get" class="card search-form">
+      <input name="q" value="{{ q }}" placeholder="Search by barcode, invoice, part name, part code, or address">
+      <button type="submit">Search</button>
+      <a class="btn secondary" href="/parcels">Reset</a>
+    </form>
 
-    return send_file(pdf_path, as_attachment=True)
+    <section class="card table-wrap">
+      <table style="min-width:980px">
+        <thead>
+          <tr>
+            <th>Barcode ID</th><th>Invoice</th><th>Part Name</th><th>Part Code</th>
+            <th>Qty</th><th>Boxes</th><th>Created</th><th>Status</th><th>Label</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in rows %}
+          <tr>
+            <td class="barcode-id">{{ r.Barcode_ID }}</td>
+            <td>{{ r.Invoice_Number or '-' }}</td>
+            <td>{{ r.Part_Name or '-' }}</td>
+            <td>{{ r.Part_Code or '-' }}</td>
+            <td>{{ r.Quantity or '-' }}</td>
+            <td>{{ r.Total_Boxes or '-' }}</td>
+            <td>{{ r.Created_Date or '-' }}</td>
+            <td>
+              {% if r.Scanned %}
+                <span class="status-badge status-scanned">Scanned</span>
+              {% else %}
+                <span class="status-badge status-pending">Pending</span>
+              {% endif %}
+            </td>
+            <td class="no-print">
+              {% if r.Label_Exists %}
+                <a class="btn secondary" href="{{ url_for('download_labels', filename=r.Barcode_ID ~ '.pdf') }}">PDF</a>
+                <a class="btn" target="_blank" rel="noopener" href="{{ url_for('print_label', filename=r.Barcode_ID ~ '.pdf') }}">Print Label</a>
+              {% else %}
+                <span class="muted">Label not found</span>
+              {% endif %}
+            </td>
+          </tr>
+          {% else %}
+          <tr><td colspan="9">No matching parcels found.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    """
+    return page("Parcels", render_template_string(body, rows=filtered, q=q))
 
 
 # =========================================================
-# OPEN / PRINT INDIVIDUAL BARCODE LABEL IN BROWSER
+# SCAN BARCODE (USB + MOBILE/WEBCAM)
 # =========================================================
-@app.route("/print-label/<barcode_id>")
-def print_label(barcode_id):
-    if not re.fullmatch(r"[A-Za-z0-9]+", barcode_id):
-        return "Invalid barcode ID", 400
+@app.route("/scan", methods=["GET", "POST"])
+def scan_page():
+    message_html = ""
+    if request.method == "POST":
+        barcode_input = clean_barcode(request.form.get("barcode_id", ""))
+        wb = None
+        try:
+            if not barcode_input:
+                raise ValueError("Please enter or scan a Barcode ID.")
 
-    pdf_path = BARCODE_DIR / f"{barcode_id}.pdf"
-    if not pdf_path.is_file():
-        return "Barcode label PDF not found", 404
+            with LOCK:
+                ensure_workbook()
+                wb = load_workbook(DB_FILE)
+                ws_master = wb["Parcel_Master"]
+                ws_scan = wb["Scan_Records"]
 
-    return send_file(
-        pdf_path,
-        mimetype="application/pdf",
-        as_attachment=False,
-        download_name=f"{barcode_id}.pdf",
+                master_cols = header_columns(ws_master)
+                m_barcode_col = master_cols.get("Barcode_ID")
+                if not m_barcode_col:
+                    raise ValueError("Parcel_Master is missing Barcode_ID.")
+
+                master_record = None
+                for row_no in range(2, ws_master.max_row + 1):
+                    val = clean_barcode(ws_master.cell(row_no, m_barcode_col).value)
+                    if val == barcode_input:
+                        master_record = row_as_dict(ws_master, row_no)
+                        break
+
+                if not master_record:
+                    raise LookupError(f"Barcode {barcode_input} was not found in Parcel_Master.")
+
+                scan_cols = header_columns(ws_scan)
+                s_barcode_col = scan_cols.get("Barcode_ID")
+                if s_barcode_col:
+                    for row_no in range(2, ws_scan.max_row + 1):
+                        val = clean_barcode(ws_scan.cell(row_no, s_barcode_col).value)
+                        if val == barcode_input:
+                            raise ValueError(f"Duplicate scan rejected: {barcode_input} is already recorded.")
+
+                now = datetime.now()
+                scan_record = {
+                    **master_record,
+                    "Barcode_ID": barcode_input,
+                    "Scan_Date": now.date(),
+                    "Scan_Time": now.strftime("%H:%M:%S"),
+                }
+                append_by_headers(ws_scan, scan_record, SCAN_HEADERS)
+                save_workbook(wb)
+                wb.close()
+                wb = None
+
+            message_html = (
+                f'<div class="success"><h2>Scan recorded</h2>'
+                f'<p>Barcode <b>{html.escape(barcode_input)}</b> '
+                f'(Invoice: <b>{html.escape(str(master_record.get("Invoice_Number") or "-"))}</b>) '
+                f'saved to <b>Scan_Records</b>.</p></div>'
+            )
+        except PermissionError:
+            if wb is not None:
+                wb.close()
+            message_html = '<div class="error">Excel file is locked. Close it and try again.</div>'
+        except LookupError as exc:
+            message_html = f'<div class="error">{html.escape(str(exc))}</div>'
+        except Exception as exc:
+            if wb is not None:
+                wb.close()
+            message_html = f'<div class="error">{html.escape(str(exc))}</div>'
+
+    body = """
+    <h1>Scan Parcel Barcode</h1>
+    <p class="muted">Use a USB barcode scanner directly in the input box, or start the mobile/webcam scanner below. Duplicate scans are blocked.</p>
+    {{ message_html|safe }}
+
+    <form id="scan-form" method="post" class="card search-form">
+      <input id="barcode_input" name="barcode_id" autofocus autocomplete="off" placeholder="Scan or enter 10-digit Barcode ID (e.g. 2612280001)">
+      <button type="submit">Record Scan</button>
+      <a class="btn secondary" href="/scan-history">View Scan History</a>
+    </form>
+
+    <section class="camera-box">
+      <h2>Camera / Webcam Scanner</h2>
+      <div class="camera-controls">
+        <button type="button" id="start-cam-btn" class="btn green">Start Camera</button>
+        <button type="button" id="stop-cam-btn" class="btn secondary" disabled>Stop Camera</button>
+        <span id="camera-status" class="camera-status">Camera idle (HTTPS or localhost required).</span>
+      </div>
+      <div id="camera-reader"></div>
+    </section>
+
+    <script src="https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.9/html5-qrcode.min.js"></script>
+    <script>
+      (function () {
+        const input = document.getElementById("barcode_input");
+        const form = document.getElementById("scan-form");
+        const startBtn = document.getElementById("start-cam-btn");
+        const stopBtn = document.getElementById("stop-cam-btn");
+        const statusEl = document.getElementById("camera-status");
+
+        let scanner = null;
+        let submitting = false;
+        let lastCode = "";
+        let lastTime = 0;
+
+        function submitBarcode(rawText) {
+          const cleaned = (rawText || "").trim().toUpperCase();
+          if (!cleaned || submitting) return;
+          const now = Date.now();
+          if (cleaned === lastCode && now - lastTime < 2500) return;
+
+          lastCode = cleaned;
+          lastTime = now;
+          submitting = true;
+          input.value = cleaned;
+          statusEl.textContent = "Detected " + cleaned + " — saving scan...";
+          stopCamera().finally(() => form.submit());
+        }
+
+        async function startCamera() {
+          if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            statusEl.textContent = "Camera API unavailable. Use HTTPS or localhost.";
+            return;
+          }
+          if (typeof Html5Qrcode === "undefined") {
+            statusEl.textContent = "Scanner library failed to load; use USB/manual input.";
+            return;
+          }
+
+          scanner = scanner || new Html5Qrcode("camera-reader");
+          const formats = typeof Html5QrcodeSupportedFormats !== "undefined"
+            ? [
+                Html5QrcodeSupportedFormats.CODE_128,
+                Html5QrcodeSupportedFormats.CODE_39,
+                Html5QrcodeSupportedFormats.EAN_13,
+                Html5QrcodeSupportedFormats.QR_CODE,
+              ]
+            : undefined;
+
+          try {
+            startBtn.disabled = true;
+            stopBtn.disabled = false;
+            statusEl.textContent = "Starting camera...";
+
+            await scanner.start(
+              { facingMode: "environment" },
+              {
+                fps: 12,
+                qrbox: { width: 420, height: 150 },
+                aspectRatio: 2.5,
+                disableFlip: false,
+                formatsToSupport: formats,
+              },
+              (decodedText) => submitBarcode(decodedText),
+              () => {}
+            );
+            statusEl.textContent = "Point camera at a Code 128 shipping barcode.";
+          } catch (err) {
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+            statusEl.textContent = "Camera error: " + (err && err.message ? err.message : err);
+          }
+        }
+
+        async function stopCamera() {
+          if (!scanner) return;
+          try {
+            if (scanner.isScanning) {
+              await scanner.stop();
+            }
+            await scanner.clear();
+          } catch (_) {
+            // Ignore teardown errors on reload/stop
+          } finally {
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+            statusEl.textContent = "Camera stopped.";
+          }
+        }
+
+        startBtn.addEventListener("click", startCamera);
+        stopBtn.addEventListener("click", stopCamera);
+        window.addEventListener("beforeunload", () => {
+          if (scanner && scanner.isScanning) {
+            scanner.stop().catch(() => {});
+          }
+        });
+      })();
+    </script>
+    """
+    return page("Scan Barcode", render_template_string(body, message_html=message_html))
+
+
+# =========================================================
+# SCAN HISTORY & PENDING PARCELS
+# =========================================================
+@app.route("/scan-history")
+def scan_history_page():
+    q = request.args.get("q", "").strip().lower()
+    rows = load_sheet_rows("Scan_Records")
+    filtered = [
+        r for r in reversed(rows)
+        if not q or q in " ".join(str(v or "") for v in r.values()).lower()
+    ]
+    body = """
+    <h1>Scan History</h1>
+    <div class="no-print"><button type="button" onclick="window.print()">Print Scan History</button></div>
+    <p class="muted">Successful first-time scans saved in <b>Scan_Records</b>.</p>
+    <form method="get" class="card history-tools">
+      <input name="q" value="{{ q }}" placeholder="Filter scans by barcode, invoice, part, or date">
+      <button type="submit">Filter</button>
+      <a class="btn secondary" href="/scan-history">Reset</a>
+    </form>
+    <section class="card table-wrap">
+      <table style="min-width:920px">
+        <thead>
+          <tr>
+            <th>Barcode ID</th><th>Invoice</th><th>Part Name</th><th>Part Code</th>
+            <th>Qty</th><th>Scan Date</th><th>Scan Time</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in rows %}
+          <tr>
+            <td class="barcode-id">{{ r.Barcode_ID }}</td>
+            <td>{{ r.Invoice_Number or '-' }}</td>
+            <td>{{ r.Part_Name or '-' }}</td>
+            <td>{{ r.Part_Code or '-' }}</td>
+            <td>{{ r.Quantity or '-' }}</td>
+            <td>{{ r.Scan_Date or '-' }}</td>
+            <td>{{ r.Scan_Time or '-' }}</td>
+          </tr>
+          {% else %}
+          <tr><td colspan="7">No scans recorded yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    """
+    return page("Scan History", render_template_string(body, rows=filtered, q=q))
+
+
+@app.route("/pending-parcels")
+def pending_parcels_page():
+    master_rows = load_sheet_rows("Parcel_Master")
+    scanned_ids = {
+        clean_barcode(r.get("Barcode_ID"))
+        for r in load_sheet_rows("Scan_Records")
+    }
+    pending = [
+        r for r in master_rows
+        if clean_barcode(r.get("Barcode_ID")) not in scanned_ids
+    ]
+
+    body = """
+    <h1>Pending Parcels</h1>
+    <div class="no-print"><button type="button" onclick="window.print()">Print Pending Parcels</button></div>
+    <div class="count-line">
+      <div class="count-chip">Registered: {{ total_count }}</div>
+      <div class="count-chip">Scanned: {{ scanned_count }}</div>
+      <div class="count-chip">Pending: {{ pending|length }}</div>
+    </div>
+    <section class="card table-wrap">
+      <table style="min-width:900px">
+        <thead>
+          <tr>
+            <th>Barcode ID</th><th>Invoice</th><th>Part Name</th><th>Part Code</th>
+            <th>Boxes</th><th>Created</th><th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for r in pending %}
+          <tr>
+            <td class="barcode-id">{{ r.Barcode_ID }}</td>
+            <td>{{ r.Invoice_Number or '-' }}</td>
+            <td>{{ r.Part_Name or '-' }}</td>
+            <td>{{ r.Part_Code or '-' }}</td>
+            <td>{{ r.Total_Boxes or '-' }}</td>
+            <td>{{ r.Created_Date or '-' }}</td>
+            <td><span class="status-badge status-pending">Pending</span></td>
+          </tr>
+          {% else %}
+          <tr><td colspan="7">All registered parcels have been scanned.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    """
+    return page(
+        "Pending Parcels",
+        render_template_string(
+            body,
+            pending=pending,
+            total_count=len(master_rows),
+            scanned_count=len(scanned_ids),
+        ),
     )
 
 
 # =========================================================
-# DOWNLOAD EXCEL
+# DOWNLOADS
 # =========================================================
 @app.route("/download-excel")
 def download_excel():
-    try:
-        with LOCK:
-            ensure_workbook()
-
-        return send_file(
-            DB_FILE,
-            as_attachment=True,
-            download_name="Parcel_Tracking_Template.xlsx",
-        )
-
-    except PermissionError:
-        return page(
-            "Excel File Locked",
-            '<div class="error">Excel file is currently unavailable. '
-            'Close Excel and retry.</div>',
-        ), 423
+    with LOCK:
+        ensure_workbook()
+        if not DB_FILE.exists():
+            abort(404)
+        return send_file(DB_FILE, as_attachment=True, download_name=DB_FILE.name)
 
 
-# =========================================================
-# BARCODE SCANNER
-# =========================================================
-@app.route("/scan", methods=["GET", "POST"])
-def scan():
-    if request.method == "POST":
-        barcode_id = request.form.get("barcode_id", "").strip().upper()
+@app.route("/labels/<filename>")
+def download_labels(filename):
+    safe_name = Path(filename).name
+    if safe_name != filename or not safe_name.lower().endswith(".pdf"):
+        abort(400)
+    target = (BARCODE_DIR / safe_name).resolve()
+    if BARCODE_DIR.resolve() not in target.parents or not target.exists():
+        abort(404)
+    return send_file(target, as_attachment=True, download_name=safe_name)
 
-        if not barcode_id:
-            return page(
-                "Scan",
-                '<div class="error">Please scan a barcode ID.</div>',
-            ), 400
 
-        wb = None
-
-        try:
-            with LOCK:
-                ensure_workbook()
-                wb = load_workbook(DB_FILE)
-
-                master = wb["Parcel_Master"]
-                scans = wb["Scan_Records"]
-
-                already_scanned = {
-                    str(row[0]).strip().upper()
-                    for row in scans.iter_rows(
-                        min_row=2,
-                        min_col=1,
-                        max_col=1,
-                        values_only=True,
-                    )
-                    if row[0]
-                }
-
-                if barcode_id in already_scanned:
-                    wb.close()
-                    wb = None
-
-                    return page(
-                        "Already Scanned",
-                        f'<div class="error"><h2>Already Scanned</h2>'
-                        f'<p>{html.escape(barcode_id)} was scanned earlier. '
-                        f'No duplicate record was saved.</p>'
-                        f'<a class="btn" href="/scan">Back to Scanner</a></div>',
-                    )
-
-                record = None
-
-                for row in master.iter_rows(min_row=2, values_only=True):
-                    if row and str(row[0] or "").strip().upper() == barcode_id:
-                        record = dict(
-                            zip(MASTER_HEADERS, row[:len(MASTER_HEADERS)])
-                        )
-                        break
-
-                if record is None:
-                    wb.close()
-                    wb = None
-
-                    return page(
-                        "Barcode Not Found",
-                        f'<div class="error"><h2>Barcode not found</h2>'
-                        f'<p>{html.escape(barcode_id)} is not in Parcel_Master.</p>'
-                        f'<a class="btn" href="/scan">Try again</a></div>',
-                    ), 404
-
-                now = datetime.now()
-
-                scan_row = [
-                    record.get(header)
-                    for header in MASTER_HEADERS
-                ] + [
-                    now.date(),
-                    now.time().replace(microsecond=0),
-                ]
-
-                scans.append(scan_row)
-                save_workbook(wb)
-
-                wb.close()
-                wb = None
-
-            return page(
-                "Scan Saved",
-                f'<div class="success"><h2>Scan saved successfully</h2>'
-                f'<p>Barcode: <b>{html.escape(barcode_id)}</b></p>'
-                f'<p>Scan date: {now:%d-%m-%Y}</p>'
-                f'<p>Scan time: {now:%I:%M:%S %p}</p>'
-                f'<p>Parcel details copied into Scan_Records.</p>'
-                f'<a class="btn" href="/scan">Scan next box</a></div>',
-            )
-
-        except PermissionError:
-            if wb is not None:
-                wb.close()
-
-            return page(
-                "Excel File Locked",
-                '<div class="error"><h2>Could not write to Excel</h2>'
-                '<p>Close Parcel_Tracking_Template.xlsx in Excel and try again.</p>'
-                '</div>',
-            ), 423
-
-        except Exception as exc:
-            if wb is not None:
-                wb.close()
-
-            return page(
-                "Scan Error",
-                f'<div class="error"><h2>Could not save scan</h2>'
-                f'<p>{html.escape(str(exc))}</p>'
-                f'<a class="btn" href="/scan">Back to Scanner</a></div>',
-            ), 400
-
-    body = """
-    <h1>Barcode Scanner</h1>
-    <p class="muted">
-      USB scanner: click the input field and scan the Code 128 barcode.
-      Most scanners send Enter automatically.
-    </p>
-
-    <div class="card">
-      <form method="post">
-        <label>BARCODE ID</label>
-        <input name="barcode_id" id="barcode_id"
-               placeholder="Scan full barcode, e.g. 20261224PAR000006"
-               autofocus required>
-        <button type="submit">Save First Scan</button>
-      </form>
-    </div>
-
-    <div class="card" style="margin-top:16px">
-      <h2>Mobile camera</h2>
-      <p class="muted">
-        Open this page on your phone using the same Wi-Fi network.
-        Camera permission may require HTTPS. If blocked, use a USB scanner
-        or configure HTTPS.
-      </p>
-      <div id="reader" style="max-width:420px"></div>
-      <p id="camera_status" class="muted"></p>
-    </div>
-
-    <script src="https://unpkg.com/html5-qrcode"></script>
-    <script>
-      const statusText = document.getElementById("camera_status");
-      const barcodeInput = document.getElementById("barcode_id");
-
-      if (typeof Html5Qrcode !== "undefined") {
-        const scanner = new Html5Qrcode("reader");
-
-        Html5Qrcode.getCameras().then(cameras => {
-          if (!cameras.length) {
-            statusText.textContent = "No camera found.";
-            return;
-          }
-
-          scanner.start(
-            { facingMode: "environment" },
-            {
-              fps: 10,
-              qrbox: { width: 280, height: 120 },
-              formatsToSupport: [
-                Html5QrcodeSupportedFormats.CODE_128
-              ]
-            },
-            decodedText => {
-              barcodeInput.value = decodedText.trim();
-              scanner.stop();
-              statusText.textContent =
-                "Barcode captured. Tap Save First Scan.";
-            },
-            () => {}
-          ).catch(error => {
-            statusText.textContent = "Camera unavailable: " + error;
-          });
-
-        }).catch(error => {
-          statusText.textContent =
-            "Camera permission unavailable: " + error;
-        });
-
-      } else {
-        statusText.textContent =
-          "Scanner library did not load. Use USB scanner.";
-      }
-    </script>
-    """
-
-    # Show the latest scan records, including the complete barcode value.
-    history = []
-    try:
-        with LOCK:
-            ensure_workbook()
-            history_wb = load_workbook(DB_FILE, read_only=True, data_only=True)
-            scan_ws = history_wb["Scan_Records"]
-            headers = [cell.value for cell in scan_ws[1]]
-            for row in scan_ws.iter_rows(min_row=2, values_only=True):
-                if not row or not row[0]:
-                    continue
-                item = dict(zip(headers, row))
-                history.append(item)
-            history_wb.close()
-        history.reverse()
-        history = history[:20]
-    except Exception:
-        history = []
-
-    history_html = render_template_string("""
-      <section class="card" style="margin-top:18px;overflow-x:auto">
-        <h2>Recent Scan History</h2>
-        <table style="min-width:680px">
-          <thead><tr><th>Full Barcode ID</th><th>From</th><th>To</th><th>Scan Date</th><th>Scan Time</th></tr></thead>
-          <tbody>
-          {% for r in history %}
-            <tr>
-              <td><span class="barcode-id">{{ r.get('Barcode_ID') or '-' }}</span></td>
-              <td>{{ r.get('From_Address') or '-' }}</td>
-              <td>{{ r.get('To_Address') or '-' }}</td>
-              <td>{{ r.get('Scan_Date') or '-' }}</td>
-              <td>{{ r.get('Scan_Time') or '-' }}</td>
-            </tr>
-          {% else %}
-            <tr><td colspan="5" style="text-align:center;color:#64748b">No scans recorded yet.</td></tr>
-          {% endfor %}
-          </tbody>
-        </table>
-      </section>
-    """, history=history)
-    return page("Scan Barcode", body + history_html)
+@app.route("/print-label/<filename>")
+def print_label(filename):
+    """Open one label PDF inline so the user can print it from the browser/PDF viewer."""
+    safe_name = Path(filename).name
+    if safe_name != filename or not safe_name.lower().endswith(".pdf"):
+        abort(400)
+    target = (BARCODE_DIR / safe_name).resolve()
+    if BARCODE_DIR.resolve() not in target.parents or not target.exists():
+        abort(404)
+    response = send_file(target, mimetype="application/pdf", as_attachment=False, download_name=safe_name)
+    response.headers["Content-Disposition"] = f'inline; filename="{safe_name}"'
+    return response
 
 
 # =========================================================
-# PARCEL LOOKUP HELPERS
-# =========================================================
-def find_parcel_row(ws, barcode_id):
-    target = str(barcode_id).strip().upper()
-    for row_number in range(2, ws.max_row + 1):
-        current = str(ws.cell(row_number, 1).value or "").strip().upper()
-        if current == target:
-            return row_number
-    return None
-
-
-def read_parcel_row(ws, row_number):
-    values = [ws.cell(row_number, col).value for col in range(1, len(MASTER_HEADERS) + 1)]
-    return dict(zip(MASTER_HEADERS, values))
-
-
-# =========================================================
-# EXISTING PARCELS / SEARCH
-# =========================================================
-@app.route("/parcels")
-def parcels():
-    try:
-        search = request.args.get("q", "").strip().lower()
-        with LOCK:
-            ensure_workbook()
-            wb = load_workbook(DB_FILE, read_only=True, data_only=True)
-            ws = wb["Parcel_Master"]
-            records = []
-            for row in ws.iter_rows(min_row=2, values_only=True):
-                if not row or not row[0]:
-                    continue
-                record = dict(zip(MASTER_HEADERS, row[:len(MASTER_HEADERS)]))
-                if search:
-                    searchable = " ".join(str(v or "") for v in record.values()).lower()
-                    if search not in searchable:
-                        continue
-                barcode_id = str(record["Barcode_ID"])
-                records.append({**record, "pdf_exists": (BARCODE_DIR / f"{barcode_id}.pdf").is_file()})
-            wb.close()
-
-        body = """
-        <h1>Existing Parcels / Barcode List</h1>
-        <p class="muted">Search, edit, print and download saved parcel entries.</p>
-        <div class="card">
-          <form method="get" action="/parcels" class="search-form">
-            <label>SEARCH BARCODE / INVOICE / PART / ADDRESS</label>
-            <input name="q" value="{{ search }}" placeholder="Enter barcode, invoice, part code...">
-            <button type="submit">Search</button>
-            <a class="btn secondary" href="/parcels">Clear</a>
-          </form>
-        </div>
-        <div class="notice"><b>Records found:</b> {{ records|length }}</div>
-        <div class="card" style="overflow-x:auto">
-          <table style="width:100%;border-collapse:collapse;min-width:900px">
-            <thead><tr style="background:#eff6ff;text-align:left">
-              <th style="padding:12px">Barcode ID</th><th style="padding:12px">Invoice</th>
-              <th style="padding:12px">Part Name</th><th style="padding:12px">Part Code</th>
-              <th style="padding:12px">Quantity</th><th style="padding:12px">Total Boxes</th><th style="padding:12px">Created Date</th><th style="padding:12px">Actions</th>
-            </tr></thead><tbody>
-            {% for r in records %}<tr>
-              <td style="padding:12px"><b class="barcode-id">{{ r.Barcode_ID }}</b></td>
-              <td style="padding:12px">{{ r.Invoice_Number or '-' }}</td>
-              <td style="padding:12px">{{ r.Part_Name or '-' }}</td>
-              <td style="padding:12px">{{ r.Part_Code or '-' }}</td>
-              <td style="padding:12px">{{ r.Quantity or '-' }}</td>
-              <td style="padding:12px">{{ r.Total_Boxes or '-' }}</td>
-              <td style="padding:12px">{{ show_date(r.Created_Date) }}</td>
-              <td style="padding:12px">
-                <a class="btn secondary" href="{{ url_for('edit_parcel', barcode_id=r.Barcode_ID) }}">Edit</a>
-                {% if r.pdf_exists %}
-                  <a class="btn" target="_blank" href="{{ url_for('print_label', barcode_id=r.Barcode_ID) }}">Print</a>
-                  <a class="btn secondary" href="{{ url_for('download_labels', filename=r.Barcode_ID ~ '.pdf') }}">Download</a>
-                {% else %}
-                  <a class="btn" href="{{ url_for('regenerate_label', barcode_id=r.Barcode_ID) }}">Create PDF</a>
-                {% endif %}
-              </td>
-            </tr>{% else %}
-              <tr><td colspan="8" style="padding:25px;text-align:center">No parcel records found.</td></tr>
-            {% endfor %}</tbody>
-          </table>
-        </div>
-        """
-        return page("Existing Parcels", render_template_string(body, records=records, search=search, show_date=_display_value))
-    except Exception as exc:
-        return page("Parcel Error", f'<div class="error">{html.escape(str(exc))}</div>'), 500
-
-
-# =========================================================
-# EDIT EXISTING PARCEL
-# =========================================================
-@app.route("/edit/<barcode_id>", methods=["GET", "POST"])
-def edit_parcel(barcode_id):
-    wb = None
-    try:
-        with LOCK:
-            ensure_workbook()
-            wb = load_workbook(DB_FILE)
-            ws = wb["Parcel_Master"]
-            found_row = find_parcel_row(ws, barcode_id)
-            if found_row is None:
-                wb.close()
-                return page("Parcel Not Found", '<div class="error">Parcel record not found.</div>'), 404
-            existing = read_parcel_row(ws, found_row)
-
-            if request.method == "POST":
-                total = int(request.form.get("total_boxes", "1"))
-                quantity = float(request.form.get("quantity", "").strip())
-                if not 1 <= total <= 500:
-                    raise ValueError("Total boxes must be between 1 and 500.")
-                if quantity <= 0:
-                    raise ValueError("Quantity must be greater than zero.")
-                updated = {
-                    "Barcode_ID": existing["Barcode_ID"],
-                    "From_Address": request.form.get("from_address", "").strip(),
-                    "To_Address": request.form.get("to_address", "").strip(),
-                    "Invoice_Number": request.form.get("invoice_number", "").strip(),
-                    "Part_Name": request.form.get("part_name", "").strip(),
-                    "Part_Code": request.form.get("part_code", "").strip(),
-                    "Material_Quality": existing.get("Material_Quality", "") or "",
-                    "Box_Quality": existing.get("Box_Quality", "") or "",
-                    "Total_Boxes": total,
-                    "Quantity": quantity,
-                    "Created_Date": existing.get("Created_Date") or datetime.now().date(),
-                }
-                required = ["From_Address", "To_Address", "Invoice_Number", "Part_Name", "Part_Code"]
-                if not all(updated[key] for key in required):
-                    raise ValueError("Please fill all required fields.")
-                for col, header in enumerate(MASTER_HEADERS, start=1):
-                    ws.cell(found_row, col).value = updated[header]
-                scans = wb["Scan_Records"]
-                for scan_row in range(2, scans.max_row + 1):
-                    scan_id = str(scans.cell(scan_row, 1).value or "").strip().upper()
-                    if scan_id == str(barcode_id).strip().upper():
-                        for col, header in enumerate(MASTER_HEADERS, start=1):
-                            scans.cell(scan_row, col).value = updated[header]
-                save_workbook(wb)
-                wb.close()
-                wb = None
-                make_label_pdf([updated])
-                return page("Parcel Updated", f'<div class="success"><h2>Parcel updated successfully!</h2><p>Barcode: <b>{html.escape(str(barcode_id))}</b></p><p>Excel and matching scan details updated. Label PDF refreshed.</p><a class="btn" href="/parcels">View All Parcels</a><a class="btn secondary" target="_blank" href="/print-label/{html.escape(str(barcode_id))}">Print Updated Label</a></div>')
-            wb.close()
-            wb = None
-
-        body = """
-        <h1>Edit Existing Parcel</h1><p class="muted">Barcode ID remains unchanged.</p>
-        <form method="post" class="card">
-          <div class="field"><label>BARCODE ID</label><input value="{{ r.Barcode_ID }}" disabled></div>
-          <div class="grid">
-            <div class="field"><label>FROM ADDRESS *</label><input name="from_address" value="{{ r.From_Address or '' }}" required></div>
-            <div class="field"><label>TO ADDRESS *</label><input name="to_address" value="{{ r.To_Address or '' }}" required></div>
-            <div class="field"><label>INVOICE NUMBER *</label><input name="invoice_number" value="{{ r.Invoice_Number or '' }}" required></div>
-            <div class="field"><label>PART NAME *</label><input name="part_name" value="{{ r.Part_Name or '' }}" required></div>
-            <div class="field"><label>PART CODE *</label><input name="part_code" value="{{ r.Part_Code or '' }}" required></div>
-            <div class="field"><label>QUANTITY *</label><input name="quantity" type="number" min="0.01" step="any" value="{{ r.Quantity or '' }}" required></div>
-            <div class="field"><label>TOTAL BOXES *</label><input name="total_boxes" type="number" min="1" max="500" value="{{ r.Total_Boxes or 1 }}" required></div>
-          </div>
-          <button type="submit">Save Updated Details</button><a class="btn secondary" href="/parcels">Cancel</a>
-        </form>
-        """
-        return page("Edit Parcel", render_template_string(body, r=existing))
-    except PermissionError:
-        if wb is not None: wb.close()
-        return page("Excel Locked", '<div class="error">Close Excel and try again.</div>'), 423
-    except Exception as exc:
-        if wb is not None: wb.close()
-        return page("Edit Error", f'<div class="error">{html.escape(str(exc))}<br><a href="/parcels">Back to Parcels</a></div>'), 400
-
-
-# =========================================================
-# REGENERATE A MISSING INDIVIDUAL LABEL
-# =========================================================
-@app.route("/regenerate-label/<barcode_id>")
-def regenerate_label(barcode_id):
-    wb = None
-    try:
-        with LOCK:
-            ensure_workbook()
-            wb = load_workbook(DB_FILE, read_only=True, data_only=True)
-            ws = wb["Parcel_Master"]
-            row_number = find_parcel_row(ws, barcode_id)
-            if row_number is None:
-                wb.close()
-                return "Parcel not found", 404
-            record = read_parcel_row(ws, row_number)
-            wb.close()
-            wb = None
-        make_label_pdf([record])
-        return page("Label Created", f'<div class="success"><h2>Barcode PDF created</h2><p>{html.escape(str(barcode_id))}</p><a class="btn" target="_blank" href="/print-label/{html.escape(str(barcode_id))}">Print</a><a class="btn secondary" href="/parcels">Back to Parcels</a></div>')
-    except Exception as exc:
-        if wb is not None: wb.close()
-        return page("Label Error", f'<div class="error">{html.escape(str(exc))}</div>'), 500
-
-
-
-# =========================================================
-# SCAN HISTORY AND PENDING PARCELS
-# =========================================================
-def _sheet_records(ws):
-    """Read a worksheet using its own header row (safe with older workbooks)."""
-    headers = [str(cell.value or "").strip() for cell in ws[1]]
-    records = []
-    for values in ws.iter_rows(min_row=2, values_only=True):
-        if not values or not any(value is not None for value in values):
-            continue
-        item = {header: values[index] if index < len(values) else None
-                for index, header in enumerate(headers) if header}
-        if item.get("Barcode_ID"):
-            records.append(item)
-    return records
-
-
-def _display_value(value):
-    if value is None or value == "":
-        return "-"
-    if hasattr(value, "strftime"):
-        try:
-            return value.strftime("%d-%m-%Y")
-        except Exception:
-            pass
-    return str(value)
-
-
-@app.route("/scan-history")
-def scan_history():
-    search = request.args.get("q", "").strip().lower()
-    wb = None
-    try:
-        with LOCK:
-            ensure_workbook()
-            wb = load_workbook(DB_FILE, read_only=True, data_only=True)
-            records = _sheet_records(wb["Scan_Records"])
-            wb.close()
-            wb = None
-        records.reverse()
-        if search:
-            records = [r for r in records if search in " ".join(_display_value(v) for v in r.values()).lower()]
-        columns = [
-            ("Barcode_ID", "Barcode ID"), ("Invoice_Number", "Invoice"),
-            ("Part_Name", "Part Name"), ("Part_Code", "Part Code"),
-            ("From_Address", "From"), ("To_Address", "To"),
-            ("Quantity", "Quantity"), ("Total_Boxes", "Total Boxes"),
-            ("Created_Date", "Created Date"), ("Scan_Date", "Scan Date"), ("Scan_Time", "Scan Time"),
-        ]
-        body = render_template_string("""
-          <h1>Scan History</h1>
-          <p class="muted">Successfully scanned boxes. Newest scans appear first.</p>
-          <div class="count-line"><div class="count-chip">Scanned records: {{ records|length }}</div></div>
-          <form class="history-tools" method="get">
-            <input name="q" value="{{ search }}" placeholder="Search barcode, invoice, part, address...">
-            <button type="submit">Search</button><a class="btn secondary" href="/scan-history">Clear</a>
-          </form>
-          <section class="card table-wrap"><table><thead><tr>
-          {% for key,label in columns %}<th>{{ label }}</th>{% endfor %}<th>Status</th>
-          </tr></thead><tbody>
-          {% for record in records %}<tr>
-            {% for key,label in columns %}<td>{% if key == 'Barcode_ID' %}<span class="barcode-id">{{ record.get(key) or '-' }}</span>{% else %}{{ show(record.get(key)) }}{% endif %}</td>{% endfor %}
-            <td><span class="status-badge status-scanned">SCANNED</span></td>
-          </tr>{% else %}<tr><td colspan="{{ columns|length + 1 }}" style="text-align:center;color:#64748b">No scan records found.</td></tr>{% endfor %}
-          </tbody></table></section>
-          <a class="btn" href="/scan">Scan Another Parcel</a>
-        """, records=records, columns=columns, search=search, show=_display_value)
-        return page("Scan History", body)
-    except Exception as exc:
-        if wb is not None:
-            wb.close()
-        return page("Scan History Error", f'<div class="error">{html.escape(str(exc))}</div>'), 500
-
-
-@app.route("/pending-parcels")
-def pending_parcels():
-    search = request.args.get("q", "").strip().lower()
-    wb = None
-    try:
-        with LOCK:
-            ensure_workbook()
-            wb = load_workbook(DB_FILE, read_only=True, data_only=True)
-            master_records = _sheet_records(wb["Parcel_Master"])
-            scan_records = _sheet_records(wb["Scan_Records"])
-            wb.close()
-            wb = None
-        scanned_ids = {str(r.get("Barcode_ID", "")).strip().upper() for r in scan_records}
-        pending = [r for r in master_records if str(r.get("Barcode_ID", "")).strip().upper() not in scanned_ids]
-        if search:
-            pending = [r for r in pending if search in " ".join(_display_value(v) for v in r.values()).lower()]
-        columns = [
-            ("Barcode_ID", "Barcode ID"), ("Invoice_Number", "Invoice"),
-            ("Part_Name", "Part Name"), ("Part_Code", "Part Code"),
-            ("From_Address", "From"), ("To_Address", "To"),
-            ("Quantity", "Quantity"), ("Total_Boxes", "Total Boxes"),
-            ("Created_Date", "Created Date"),
-        ]
-        body = render_template_string("""
-          <h1>Pending Parcels</h1>
-          <p class="muted">Registered box barcodes that have not been scanned yet. A successful scan automatically removes that barcode from this list.</p>
-          <div class="count-line"><div class="count-chip">Pending boxes: {{ records|length }}</div><div class="count-chip">Total scanned records: {{ scanned_count }}</div></div>
-          <form class="history-tools" method="get">
-            <input name="q" value="{{ search }}" placeholder="Search barcode, invoice, part, address...">
-            <button type="submit">Search</button><a class="btn secondary" href="/pending-parcels">Clear</a>
-          </form>
-          <section class="card table-wrap"><table><thead><tr>
-          {% for key,label in columns %}<th>{{ label }}</th>{% endfor %}<th>Status</th><th>Action</th>
-          </tr></thead><tbody>
-          {% for record in records %}<tr>
-            {% for key,label in columns %}<td>{% if key == 'Barcode_ID' %}<span class="barcode-id">{{ record.get(key) or '-' }}</span>{% else %}{{ show(record.get(key)) }}{% endif %}</td>{% endfor %}
-            <td><span class="status-badge status-pending">PENDING</span></td>
-            <td><a class="btn" href="/scan">Scan</a></td>
-          </tr>{% else %}<tr><td colspan="{{ columns|length + 2 }}" style="text-align:center;color:#64748b">No pending parcels. All registered barcodes have been scanned.</td></tr>{% endfor %}
-          </tbody></table></section>
-          <a class="btn secondary" href="/parcels">View All Parcels</a>
-        """, records=pending, columns=columns, search=search, scanned_count=len(scanned_ids), show=_display_value)
-        return page("Pending Parcels", body)
-    except Exception as exc:
-        if wb is not None:
-            wb.close()
-        return page("Pending Parcels Error", f'<div class="error">{html.escape(str(exc))}</div>'), 500
-
-
-# =========================================================
-# LOCAL IP AND STARTUP
+# ENTRYPOINT
 # =========================================================
 def get_local_ip():
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-
     try:
-        sock.connect(("8.8.8.8", 80))
-        ip = sock.getsockname()[0]
-    except Exception:
-        ip = "127.0.0.1"
-    finally:
-        sock.close()
-
-    return ip
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
 
 
 if __name__ == "__main__":
     ensure_workbook()
-
-    print("\nParcelTrack is running")
-    print("This PC: http://127.0.0.1:5000")
-    print(f"Same Wi-Fi: http://{get_local_ip()}:5000")
-    print(f"EXACT EXCEL FILE: {DB_FILE}")
-    print("Keep this window open. Press Ctrl+C to stop.\n")
-
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    port = int(os.environ.get("PORT", "5000"))
+    print(f"ParcelTrack running at http://127.0.0.1:{port} (LAN: http://{get_local_ip()}:{port})")
+    app.run(host="0.0.0.0", port=port, debug=False)
